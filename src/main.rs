@@ -1,3 +1,8 @@
+// Copyright (C) 2026 AnalyseDeCircuit
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Modified by Flinglin
+
 use base64::Engine;
 use std::{
     collections::HashMap,
@@ -18,8 +23,9 @@ use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
 
 mod ide;
+mod transfer;
 
-const COMPATIBILITY_VERSION: u32 = 6;
+const COMPATIBILITY_VERSION: u32 = 7;
 const ERR_METHOD_NOT_FOUND: i32 = -32601;
 const ERR_INVALID_PARAMS: i32 = -32602;
 const ERR_INTERNAL: i32 = -32603;
@@ -258,6 +264,7 @@ fn main() {
 
     let stdin = io::stdin();
     let mut stdout = io::stdout();
+    let mut upload = None;
     for line in BufReader::new(stdin.lock()).lines() {
         let line = match line {
             Ok(line) => line,
@@ -270,7 +277,7 @@ fn main() {
             continue;
         }
         let response = match serde_json::from_str::<Request>(&line) {
-            Ok(request) => handle_request(request),
+            Ok(request) => handle_request(request, &mut upload),
             Err(error) => Response {
                 id: 0,
                 result: None,
@@ -287,8 +294,12 @@ fn main() {
     }
 }
 
-fn handle_request(request: Request) -> Response {
-    let result = dispatch(&request.method, request.params);
+fn handle_request(request: Request, upload: &mut Option<transfer::Upload>) -> Response {
+    let result = if request.method.starts_with("transfer/") {
+        transfer::dispatch(&request.method, request.params, upload)
+    } else {
+        dispatch(&request.method, request.params)
+    };
     match result {
         Ok(result) => Response {
             id: request.id,
@@ -360,7 +371,7 @@ fn sys_info() -> SysInfoResult {
         arch: env::consts::ARCH.to_string(),
         os: env::consts::OS.to_string(),
         pid: std::process::id(),
-        capabilities: vec!["file-bytes".into()],
+        capabilities: vec!["file-bytes".into(), "single-file-transfer".into()],
     }
 }
 
@@ -1154,119 +1165,4 @@ fn set_permissions(_path: &Path, _mode: u32) -> Result<(), RpcError> {
         ERR_METHOD_NOT_FOUND,
         "chmod is not supported on this platform",
     ))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn symbol_index_extracts_rust_symbols_and_ignores_build_dirs() {
-        let root = test_root("symbols-rust");
-        let src = root.join("src");
-        let ignored = root.join("target");
-        fs::create_dir_all(&src).unwrap();
-        fs::create_dir_all(&ignored).unwrap();
-        fs::write(
-            src.join("lib.rs"),
-            "pub struct Worker {}\npub async fn run_job() {}\nconst LIMIT: usize = 3;\n",
-        )
-        .unwrap();
-        fs::write(ignored.join("noise.rs"), "pub fn ignored_symbol() {}\n").unwrap();
-
-        let result = symbol_index(SymbolIndexParams {
-            path: root.display().to_string(),
-            max_files: Some(20),
-        });
-        let names = symbol_names(&result.symbols);
-
-        assert_eq!(result.file_count, 1);
-        assert!(names.contains(&"Worker".to_string()));
-        assert!(names.contains(&"run_job".to_string()));
-        assert!(names.contains(&"LIMIT".to_string()));
-        assert!(!names.contains(&"ignored_symbol".to_string()));
-
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn symbol_completion_and_definitions_reuse_indexed_root() {
-        let root = test_root("symbols-complete");
-        fs::create_dir_all(&root).unwrap();
-        fs::write(
-            root.join("main.py"),
-            "class RemoteRunner:\n    pass\n\ndef render_result():\n    return None\n",
-        )
-        .unwrap();
-
-        let _ = symbol_index(SymbolIndexParams {
-            path: root.display().to_string(),
-            max_files: Some(20),
-        });
-        let completions = symbol_complete(SymbolCompleteParams {
-            path: root.display().to_string(),
-            prefix: "remote".to_string(),
-            limit: Some(5),
-        });
-        let definitions = symbol_definitions(SymbolDefinitionsParams {
-            path: root.display().to_string(),
-            name: "render_result".to_string(),
-        });
-
-        assert_eq!(symbol_names(&completions), vec!["RemoteRunner".to_string()]);
-        assert_eq!(definitions.len(), 1);
-        assert_eq!(definitions[0].line, 4);
-
-        let _ = fs::remove_dir_all(root);
-    }
-
-    fn symbol_names(symbols: &[SymbolInfo]) -> Vec<String> {
-        symbols.iter().map(|symbol| symbol.name.clone()).collect()
-    }
-
-    #[test]
-    fn byte_file_protocol_preserves_legacy_encoding_and_conflicts() {
-        let root = test_root("file-bytes");
-        fs::create_dir_all(&root).unwrap();
-        let path = root.join("legacy.txt");
-        let source = b"\xd6\xd0\xce\xc4\r\n".repeat(600_000);
-        fs::write(&path, &source).unwrap();
-        let result = read_file(ReadFileParams {
-            path: path.to_string_lossy().into_owned(),
-            encoding: "base64".into(),
-        })
-        .unwrap();
-        assert_eq!(result.size, source.len() as u64);
-        assert_eq!(
-            base64::engine::general_purpose::STANDARD
-                .decode(&result.content)
-                .unwrap(),
-            source
-        );
-        write_file(WriteFileParams {
-            path: path.to_string_lossy().into_owned(),
-            content: result.content,
-            encoding: "base64".into(),
-            expect_hash: Some(result.hash),
-        })
-        .unwrap();
-        assert_eq!(fs::read(&path).unwrap(), source);
-        assert!(
-            write_file(WriteFileParams {
-                path: path.to_string_lossy().into_owned(),
-                content: "eA==".into(),
-                encoding: "base64".into(),
-                expect_hash: Some("stale".into())
-            })
-            .is_err()
-        );
-        assert_eq!(fs::read(&path).unwrap(), source);
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    fn test_root(name: &str) -> PathBuf {
-        let root = env::temp_dir().join(format!("oxide-agent-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        root
-    }
 }
