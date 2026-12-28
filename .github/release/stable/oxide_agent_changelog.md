@@ -22,3 +22,13 @@ section as the detailed changelog attached to the corresponding GitHub Release.
 ### English
 
 - Fix swap file permission issues on Unix
+
+## 0.1.2
+
+### 中文
+
+- 修复一些已知问题
+
+### English
+
+- Fix some issues
